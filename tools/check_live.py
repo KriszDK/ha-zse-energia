@@ -73,6 +73,12 @@ async def main() -> None:
         n = len(v) if isinstance(v, (list, dict)) else v
         print(f"  {k:12} {'MISSING' if v is None else 'ok'} ({n})")
 
+    print("\nField names (no values), to spot changes in the portal's answers:")
+    for k in ("zucty", "vztahy", "rozpisy", "zostatok", "faktury"):
+        v = raw.get(k)
+        first = v[0] if isinstance(v, list) and v else v
+        print(f"  {k:12} {sorted(first) if isinstance(first, dict) else first}")
+
     data = parser.build(raw, date.today())
     show("Partner level", data["partner"])
     for zu, acc in data["accounts"].items():

@@ -5,6 +5,9 @@ sign in through Azure AD B2C with an e-mail account, exchange the authorization
 code for the portal's own bearer token, then call the read-only JSON methods
 (``POST /japi/<Service>/<method>`` with positional-argument arrays).
 
+Since 2026-12-07 the list methods take ``{"opCislo": [partner]}`` and answer one group per
+partner, ``[{"opCislo": ..., "data": [...]}]``.
+
 No Home Assistant imports here, so it can be tested stand-alone.
 """
 from __future__ import annotations
@@ -15,6 +18,7 @@ import json
 import logging
 import re
 import time
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -29,8 +33,10 @@ _LOGGER = logging.getLogger(__name__)
 _TIMEOUT = aiohttp.ClientTimeout(total=30)
 _SETTINGS_RE = re.compile(r"var SETTINGS = (\{.*?\});\s*</script>", re.S)
 _TOKEN_MARGIN = 300  # renew the token this many seconds before it expires
-_PAGE_SIZE = 50
+_PAGE_SIZE = 1000  # what the web app asks for
 _MAX_PAGES = 6
+_MAX_OLDER_YEARS = 25
+_BALANCE_KEYS = ("sumaNedoplatky", "sumaNedoplatkyPoSplatnosti", "sumaPreplatky")
 # never sent anywhere but the HTTPS origin they were meant for (see _redirect_headers)
 _SENSITIVE_HEADERS = frozenset({"authorization", "x-csrf-token"})
 
@@ -273,34 +279,113 @@ async def _optional(coro: Any) -> Any:
         return None
 
 
+def _is_group(item: Any) -> bool:
+    return isinstance(item, dict) and "opCislo" in item and "data" in item
+
+
+def _rows(response: Any, method: str) -> list[Any]:
+    """The records of a list answer, with the per-partner groups removed.
+
+    A plain list of records (the form used before 2026-12-07) is accepted too. Anything else is
+    an error: reading it as "no data" would silently empty the sensors.
+    """
+    if response is None:
+        return []
+    if not isinstance(response, list):
+        raise ZseError(f"{method}: unexpected answer; the portal may have changed")
+    out: list[Any] = []
+    for item in response:
+        if not _is_group(item):
+            out.append(item)
+        elif isinstance(item["data"], list):
+            out.extend(item["data"])
+        elif item["data"] is not None:
+            out.append(item["data"])
+    return out
+
+
+def _as_date(value: Any) -> date | None:
+    """A portal date: ISO text or epoch milliseconds."""
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value / 1000, timezone.utc).date()
+        return date.fromisoformat(str(value)[:10]) if value else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 async def _paged_invoices(client: ZseClient) -> list[dict]:
+    """The whole invoice history of the partner."""
     out: list[dict] = []
     seen: set[str] = set()
-    for page in range(1, _MAX_PAGES + 1):
-        chunk = await client.async_call(
-            DATA_SERVICE,
-            "getStavUctuFaktury",
-            [{"cisloOP": client.partner, "pageSize": _PAGE_SIZE, "page": page}],
+
+    async def collect(**window: str) -> date | None:
+        """All pages of one query; return the date the answer says it is complete from."""
+        since = None
+        for page in range(1, _MAX_PAGES + 1):
+            query = {"opCislo": client.partner, "pageSize": _PAGE_SIZE, "page": page, **window}
+            response = await client.async_call(DATA_SERVICE, "getStavUctuFaktury", [[query]])
+            chunk = _rows(response, "getStavUctuFaktury")
+            for group in response or []:
+                if _is_group(group):
+                    since = since or _as_date(group.get("nacitaneOd"))
+            new = {str(f.get("id") or json.dumps(f, sort_keys=True)): f for f in chunk}
+            new = {key: f for key, f in new.items() if key not in seen}
+            if not new:
+                break
+            seen.update(new)
+            out.extend(new.values())
+        return since
+
+    # some accounts get only the recent part, with the date it starts at; read back year by year
+    since = await collect()
+    for _ in range(_MAX_OLDER_YEARS):
+        if since is None:
+            break
+        older = await collect(
+            splatnostDatumOd=(since - timedelta(days=365)).isoformat(),
+            splatnostDatumDo=(since - timedelta(days=1)).isoformat(),
         )
-        if not chunk:
+        if older is not None and older >= since:
             break
-        first = str(chunk[0].get("id"))
-        if first in seen:
-            break
-        seen.add(first)
-        out += chunk
+        since = older
     return out
+
+
+async def _balance(client: ZseClient) -> dict | None:
+    """Amounts to pay / overdue / overpaid of the partner, or None.
+
+    The web app no longer calls this method, so which argument form it wants is not known:
+    try the new one, then the old one.
+    """
+    for args in ([{"opCislo": [client.partner]}], [client.partner]):
+        response = await _optional(client.async_call(DATA_SERVICE, "getPohladavkyZostatok", args))
+        if _is_group(response):
+            response = [response]
+        records = _rows(response, "getPohladavkyZostatok") if isinstance(response, list) else [response]
+        found = [r for r in records if isinstance(r, dict) and any(k in r for k in _BALANCE_KEYS)]
+        if len(found) == 1:
+            return found[0]
+    return None
 
 
 async def async_fetch_raw(client: ZseClient) -> dict[str, Any]:
     """Collect everything the sensors need (read-only calls)."""
     p = client.partner
     call = client.async_call
-    zucty = await call(DATA_SERVICE, "getZmluvneUcty", [p])
-    vztahy = await call(DATA_SERVICE, "getZmluvneVztahy", [p])
-    rozpisy = await call(DATA_SERVICE, "getRozpisyZaloh", [p])
-    zostatok = await call(DATA_SERVICE, "getPohladavkyZostatok", [p])
-    faktury = await _optional(_paged_invoices(client))
+
+    async def listing(method: str) -> list[Any]:
+        return _rows(await call(DATA_SERVICE, method, [{"opCislo": [p]}]), method)
+
+    zucty = await listing("getZmluvneUcty")
+    vztahy = await listing("getZmluvneVztahy")
+    rozpisy = await listing("getRozpisyZaloh")
+    zostatok = await _balance(client)
+    try:
+        faktury = await _paged_invoices(client)
+    except ZseApiError as err:
+        _LOGGER.warning("Could not read the ZSE invoices, payment values stay empty: %s", err)
+        faktury = None
 
     om_detail: dict[str, Any] = {}
     spotreba: dict[str, Any] = {}
